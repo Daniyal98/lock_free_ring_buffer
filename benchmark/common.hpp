@@ -46,6 +46,27 @@ inline void pin_thread(int cpu) {
 #endif
 }
 
+// Pins the calling thread for the current scope, then restores its old affinity.
+// New threads inherit their creator's affinity, so a pin left on the benchmark main
+// thread would squeeze every later multi-threaded benchmark onto one CPU.
+class ScopedPin {
+#if defined(__linux__)
+  cpu_set_t old_;
+
+public:
+  explicit ScopedPin(int cpu) {
+    pthread_getaffinity_np(pthread_self(), sizeof(old_), &old_);
+    pin_thread(cpu);
+  }
+  ~ScopedPin() { pthread_setaffinity_np(pthread_self(), sizeof(old_), &old_); }
+#else
+public:
+  explicit ScopedPin(int) {}
+#endif
+  ScopedPin(const ScopedPin &) = delete;
+  ScopedPin &operator=(const ScopedPin &) = delete;
+};
+
 // CPUs come from the environment so they can be matched to the machine's topology.
 // Pick two different *physical* cores (check `lscpu -e`): SMT siblings share L1/L2
 // and make cross-thread numbers look far better than cross-core reality.
