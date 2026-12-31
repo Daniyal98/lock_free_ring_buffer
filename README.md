@@ -80,41 +80,44 @@ benchmark/run_bench.sh build 2 4   # build dir, then two CPUs on different physi
 - **Baseline:** `MutexQueue`, the same bounded ring and interface guarded by `std::mutex`, so the comparison isolates the cost of synchronisation.
 - **Core choice matters.** On the test machine, CPUs 2 and 3 are SMT siblings of one physical core and share L1/L2; CPUs 2 and 4 are separate cores. Check `lscpu -e` and pass two different `CORE`s.
 
-**Test machine:** AMD Ryzen 7 260 laptop (8 cores / 16 threads), Linux 7.3 (CachyOS), GCC 16.2.1, `-O3 -march=native`. The `powersave` governor was active and no cores were isolated, so the `max` column shows OS interrupts and preemption, not the queues. These are single-machine numbers; rerun them on your own hardware.
+**Test machine:** AMD Ryzen 7 260 laptop (8 cores / 16 threads), Linux 7.4 (CachyOS), GCC 16.2.1, `-O3 -march=native`, measured 2026-12-31. The `powersave` governor was active, no cores were isolated and a desktop session was running, so the `max` column shows OS interrupts and preemption, not the queues. Every number is the median of 3 full runs. These are single-machine numbers; rerun them on your own hardware.
 
 ### Round-trip latency, ns (CPU 2 ↔ CPU 4)
 
 | Queue | p50 | p90 | p99 | p99.9 | p99.99 | max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| SPSC  | 141 | 161 | 180 | 551 | 2,194 | 767,270 |
-| MPMC  | 130 | 131 | 171 | 561 | 2,004 | 747,223 |
-| Mutex | 871 | 1,413 | 2,204 | 4,929 | 10,710 | 672,203 |
+| SPSC  | 150 | 171 | 200 | 621 | 3,066 | 81,352 |
+| MPMC  | 130 | 141 | 190 | 451 | 2,645 | 95,900 |
+| Mutex | 972 | 1,473 | 2,073 | 5,420 | 12,163 | 105,227 |
 
-### SPSC before and after this revision (same tool, same machine, 2 runs each)
+### SPSC original vs current (same tool, same machine, 3 runs each)
 
 | Version | p50 | p99 | p99.9 |
 | --- | ---: | ---: | ---: |
-| Original (`835b776`: per-slot `std::atomic<T>`, no cached indices) | 170 | 201–260 | 591–701 |
-| Current | 140–141 | 171–180 | 410–551 |
+| Original (`835b776`: per-slot `std::atomic<T>`, no cached indices) | 180–190 | 210–211 | 582–651 |
+| Current | 150 | 191–220 | 561–621 |
+
+The median improved by about 17%; the tails are within run-to-run noise.
 
 ### Throughput, median
 
 | Benchmark | SPSC | MPMC | Mutex |
 | --- | ---: | ---: | ---: |
-| Uncontended push+pop, 1 thread | 5.3 ns (191 M/s) | 7.4 ns (136 M/s) | 7.9 ns (128 M/s) |
-| Producer → consumer, 2 cores | 9.5 M items/s | 10.6 M items/s | 8.9 M items/s |
+| Uncontended push+pop, 1 thread | 5.0 ns (201 M/s) | 7.7 ns (130 M/s) | 8.2 ns (122 M/s) |
+| Producer → consumer, 2 cores | 10.4 M items/s | 10.1 M items/s | 17.4 M items/s |
 
 | Threads sharing one queue | MPMC | Mutex |
 | ---: | ---: | ---: |
-| 1 | 89 M items/s | 93 M items/s |
-| 2 | 40 M items/s | 47 M items/s |
-| 4 | 18 M items/s | 24 M items/s |
-| 8 | 8.7 M items/s | 13 M items/s |
+| 1 | 87 M items/s | 90 M items/s |
+| 2 | 13 M items/s | 18 M items/s |
+| 4 | 13 M items/s | 15 M items/s |
+| 8 | 10 M items/s | 9.5 M items/s |
 
-SPSC producer → consumer throughput varied between 9.5 and 12.2 M items/s across runs on this machine.
+Producer → consumer throughput is sensitive to stack and code layout: while the benchmark was being developed, SPSC ranged from 9.3 to 12.6 M items/s and the mutex queue from 12.8 to 17.9 M items/s. The contended threads are not pinned, so the scheduler picks their cores.
 
 ### What the numbers say
 
-1. **For hand-off latency, lock-free clearly wins.** Median round trip is about 130–140 ns against about 870 ns for the mutex queue, and roughly 12× lower at p99. A one-way SPSC hand-off of about 70 ns is close to the cost of one cross-core cache-line transfer on this CPU.
-2. **MPMC slightly beats SPSC on latency and saturated throughput.** A likely cause: MPMC keeps the sequence number and the data in the same cache line, so a hand-off moves one line, while the index-based SPSC moves two (`tail_` and the slot). When the queue runs full, adjacent 8-byte SPSC slots also share lines between the producer's write and the consumer's read. Next steps: confirm with `perf c2c`, try a per-slot flag or batched index publication for the SPSC, and re-measure.
-3. **Under heavy contention, the mutex queue beats the CAS-based MPMC** (8 threads: 13 M vs 8.7 M items/s). Here lock-free buys freedom from blocking, not throughput: threads never sleep on a futex or wait on a preempted lock holder. A likely cost is CAS-retry traffic on the shared `head_`/`tail_` lines.
+1. **For hand-off latency, lock-free clearly wins.** Median round trip is 130–150 ns against about 970 ns for the mutex queue, and roughly 10× lower at p99. A one-way SPSC hand-off is about 75 ns.
+2. **For saturated producer → consumer throughput, the mutex queue wins** (17.4 M vs about 10 M items/s). A likely cause is batching: a thread that keeps re-taking the lock moves several items while the cache lines stay on its core, whereas the lock-free queues pass lines between cores for nearly every item. Next steps: confirm with `perf c2c`, then try batched index publication for the SPSC.
+3. **MPMC slightly beats SPSC on latency.** A likely cause: MPMC keeps the sequence number and the data in the same cache line, so a hand-off moves one line, while the index-based SPSC moves two (`tail_` and the slot).
+4. **Under contention, neither design scales.** The mutex queue leads at 2 and 4 threads, and the two are about level at 8. Here lock-free buys freedom from blocking, not throughput: threads never sleep on a futex or wait on a preempted lock holder.

@@ -29,16 +29,18 @@ template <class Q> static void BM_Uncontended(benchmark::State &state) {
 // cores. Reports items/s through the queue.
 template <class Q> static void BM_ProducerConsumer(benchmark::State &state) {
   auto q = std::make_unique<Q>();
-  std::atomic<bool> done{false};
+  // On its own cache line: the producer polls it, and sharing a line with the
+  // consumer's stack variables cost the mutex case ~40% of its throughput.
+  struct alignas(64) { std::atomic<bool> flag{false}; } done;
 
   std::thread producer([&] {
     pin_thread(cpu_from_env("LFRB_CPU_PRODUCER", 2));
     std::uint64_t i = 0;
-    while (!done.load(std::memory_order_relaxed)) {
+    while (!done.flag.load(std::memory_order_relaxed)) {
       if (q->push(i)) ++i;
     }
   });
-  pin_thread(cpu_from_env("LFRB_CPU_CONSUMER", 4));
+  const ScopedPin pin(cpu_from_env("LFRB_CPU_CONSUMER", 4));
 
   for (auto _ : state) {
     std::optional<std::uint64_t> v;
@@ -47,7 +49,7 @@ template <class Q> static void BM_ProducerConsumer(benchmark::State &state) {
     benchmark::DoNotOptimize(v);
   }
 
-  done.store(true, std::memory_order_relaxed);
+  done.flag.store(true, std::memory_order_relaxed);
   producer.join();
   state.SetItemsProcessed(state.iterations());
 }
